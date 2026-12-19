@@ -17,7 +17,7 @@ PROVIDERS=(
   'deepseek|DeepSeek|https://chat.deepseek.com/a/chat'
 )
 
-OPEN_CMD=''
+OPEN_CMD=()
 EXACT=0
 PRINT_ONLY=0
 DELAY=1
@@ -66,22 +66,24 @@ urlencode() {
 }
 
 pick_browser() {
-  [ -n "$OPEN_CMD" ] && return
-  local candidate
+  [ ${#OPEN_CMD[@]} -gt 0 ] && return
+  local candidate cmd
   for candidate in brave-browser brave "${BROWSER:-}"; do
-    if [ -n "$candidate" ] && command -v "$candidate" >/dev/null 2>&1; then
-      OPEN_CMD="$candidate"
+    [ -n "$candidate" ] || continue
+    cmd=${candidate%% *}
+    if command -v "$cmd" >/dev/null 2>&1; then
+      read -r -a OPEN_CMD <<< "$candidate"
       return
     fi
   done
-  OPEN_CMD='xdg-open'
+  OPEN_CMD=(xdg-open)
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     -b|--browser)
       [ $# -ge 2 ] || die "$1 needs a command"
-      OPEN_CMD="$2"
+      read -r -a OPEN_CMD <<< "$2"
       shift 2
       ;;
     -d|--delay)
@@ -97,6 +99,7 @@ while [ $# -gt 0 ]; do
     -e|--exact) EXACT=1; shift ;;
     -n|--no-open) PRINT_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
     -*) die "unknown option $1 (try --help)" ;;
     *) break ;;
   esac
@@ -114,7 +117,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -b|--browser)
       [ $# -ge 2 ] || die "$1 needs a command"
-      OPEN_CMD="$2"; shift 2 ;;
+      read -r -a OPEN_CMD <<< "$2"; shift 2 ;;
     -p|--providers)
       [ $# -ge 2 ] || die "$1 needs a provider list"
       PROVIDERS_FILTER="$2"; shift 2 ;;
@@ -130,7 +133,7 @@ while [ $# -gt 0 ]; do
 done
 
 case "$DELAY" in
-  '' | *[!0-9.]*) die "--delay wants a number, got '$DELAY'" ;;
+  '' | . | *[!0-9.]* | *.*.*) die "--delay wants a number, got '$DELAY'" ;;
 esac
 
 SELECTED=()
@@ -164,7 +167,7 @@ ENCODED=$(printf '%s' "$PAYLOAD" | urlencode)
 pick_browser
 
 [ "$PRINT_ONLY" -eq 0 ] &&
-  printf 'launcher: %s\ndelay:    %ss\nprompt:   %s\n\n' "$OPEN_CMD" "$DELAY" "$PAYLOAD"
+  printf 'launcher: %s\ndelay:    %ss\nprompt:   %s\n\n' "${OPEN_CMD[*]}" "$DELAY" "$PAYLOAD"
 
 total=${#SELECTED[@]}
 i=0
@@ -178,7 +181,7 @@ for id in "${SELECTED[@]}"; do
   url="${base}?prompt=${ENCODED}&send=1"
   printf '%s [%d/%d] %s\n' "$label" "$i" "$total" "$url"
   if [ "$PRINT_ONLY" -eq 0 ]; then
-    if ! "$OPEN_CMD" "$url" >/dev/null 2>&1; then
+    if ! "${OPEN_CMD[@]}" "$url" >/dev/null 2>&1; then
       printf '  ! launcher failed for %s\n' "$label" >&2
     fi
     [ "$i" -lt "$total" ] && sleep "$DELAY"

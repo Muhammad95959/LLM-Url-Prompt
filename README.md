@@ -73,6 +73,6 @@ Launcher order: `--browser`, `brave-browser`, `brave`, `$BROWSER`, `xdg-open`. E
 
 Log lines are prefixed `[llm-url-prompt]` — which adapter matched, whether the fill landed, which control was clicked.
 
-`no enabled send control after 2 rounds — not sending` is a **warning**, not a crash (Firefox's Error Console shows it with a stack trace): the fill worked, but no enabled send control was found in 8s + 3s. The same message lists every nearby control with its test id, aria-label, all four disabled signals and position — that line is usually enough to fix an adapter.
+`no enabled send control after 3 strategies — not sending` is a **warning**, not a crash (Firefox's Error Console shows it with a stack trace): the fill worked, but no enabled send control was found. Each fill strategy gets its own wait (8s, then 3s per retry), and the same message lists every nearby control with its test id, aria-label, all four disabled signals and position — that line is usually enough to fix an adapter.
 
 For the full markup, paste `debug-dump.js` into the page console with a prompt filled but **not yet sent** and call `dumpSend()`; it copies JSON to the clipboard. It is standalone because content-script globals such as `LLM` are invisible in the page console.

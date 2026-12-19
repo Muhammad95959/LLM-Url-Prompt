@@ -17,15 +17,23 @@ var LLM = (function () {
   // Walks open shadow roots. Throttled by the caller; Gemini's <rich-textarea>
   // is the main reason this exists.
   function deepQueryAll(selector) {
-    const out = fastQueryAll(selector);
+    const out = [];
+    const seen = new Set();
+    const add = (root) => {
+      for (const el of fastQueryAll(selector, root)) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        out.push(el);
+      }
+    };
     const walk = (root) => {
-      const hosts = fastQueryAll('*', root);
-      for (const el of hosts) {
+      for (const el of fastQueryAll('*', root)) {
         if (!el.shadowRoot) continue;
-        for (const found of fastQueryAll(selector, el.shadowRoot)) out.push(found);
+        add(el.shadowRoot);
         walk(el.shadowRoot);
       }
     };
+    add(document);
     walk(document);
     return out;
   }
@@ -36,7 +44,7 @@ var LLM = (function () {
     const r = el.getBoundingClientRect();
     if (!r.width || !r.height) return false;
     const cs = getComputedStyle(el);
-    return cs.display !== 'none' && cs.visibility !== 'hidden';
+    return cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0';
   }
 
   // Every site marks "cannot send yet" differently: real [disabled],
@@ -50,7 +58,8 @@ var LLM = (function () {
     if (!el) return true;
     if (el.disabled === true) return true;
     if (el.getAttribute('aria-disabled') === 'true') return true;
-    if (el.hasAttribute('data-visually-disabled')) return true;
+    const visuallyDisabled = el.getAttribute('data-visually-disabled');
+    if (visuallyDisabled !== null && visuallyDisabled !== 'false') return true;
     if (!hasNativeDisabled(el) && typeof el.className === 'string' && /(^|\s|-)disabled(\s|-|$)/.test(el.className)) return true;
     return !isVisible(el);
   }
@@ -99,6 +108,18 @@ var LLM = (function () {
   }
 
   function selectAll(el) {
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      try {
+        el.select();
+      } catch (_) {
+        try {
+          el.setSelectionRange(0, el.value.length);
+        } catch (_) {
+          /* selection is best effort */
+        }
+      }
+      return;
+    }
     const sel = getSelection();
     if (!sel) return;
     const range = document.createRange();
@@ -127,81 +148,118 @@ var LLM = (function () {
       else p.appendChild(document.createElement('br'));
       el.appendChild(p);
     }
-    el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: text }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(
+      new InputEvent('input', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: text }),
+    );
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   }
 
   // React-controlled <textarea>: bypass React's value tracker.
   function nativeValue(el, text) {
     el.focus();
+    const previous = el.value;
     const proto = Object.getPrototypeOf(el);
     const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
     if (setter) setter.call(el, text);
     else el.value = text;
-    if (el._valueTracker) el._valueTracker.setValue(el.value);
-    el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: text }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
+    const tracker = el._valueTracker;
+    if (tracker && typeof tracker.setValue === 'function') tracker.setValue(previous);
+    el.dispatchEvent(
+      new InputEvent('input', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: text }),
+    );
+    el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   }
 
-  function matches(el, text, ratio) {
-    const got = elText(el);
-    const want = text.trim();
+  function normalizeText(value) {
+    return String(value || '')
+      .replace(/\u200b/g, '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function matches(el, text) {
+    if (!el || !el.isConnected) return false;
+    const got = normalizeText(elText(el));
+    const want = normalizeText(text);
     if (!want) return got === '';
-    const needed = Math.max(1, Math.floor(want.length * (ratio || 0.9)));
-    return got.length >= Math.min(want.length, needed);
+    return got === want;
+  }
+
+  function pasteInto(el, text) {
+    el.focus();
+    selectAll(el);
+    try {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt });
+      const cd = ev.clipboardData;
+      if (!cd || cd.getData('text/plain') !== text) {
+        try {
+          Object.defineProperty(ev, 'clipboardData', { value: dt });
+        } catch (_) {
+          /* leave the browser's clipboardData */
+        }
+      }
+      el.dispatchEvent(ev);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   // Ordered fill strategies; the first one that lands wins.
-  function fillStrategies(text) {
-    return [
-      // Quill / Lexical listen to paste; also handles multi-line correctly.
-      function pasteInto(el) {
-        el.focus();
-        try {
-          const dt = new DataTransfer();
-          dt.setData('text/plain', text);
-          const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
-          if (!ev.clipboardData) Object.defineProperty(ev, 'clipboardData', { value: dt });
-          el.dispatchEvent(ev);
-          return true;
-        } catch (_) {
-          return false;
-        }
-      },
-      function insertViaExec(el) {
-        return !!execInsert(el, text);
-      },
-      function paragraphs(el) {
-        if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
-          nativeValue(el, text);
-          return true;
-        }
-        buildParagraphs(el, text);
+  function fillStrategies(text, el) {
+    const nativeOrParagraphs = function (target) {
+      if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
+        nativeValue(target, text);
         return true;
-      },
-    ];
+      }
+      buildParagraphs(target, text);
+      return true;
+    };
+    const exec = function (target) {
+      return !!execInsert(target, text);
+    };
+    const paste = function (target) {
+      return pasteInto(target, text);
+    };
+    if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')) {
+      return [nativeOrParagraphs, exec, paste];
+    }
+    return [paste, exec, nativeOrParagraphs];
   }
 
   // `opts.start` skips strategies already tried, so a caller can retry with the
   // next one — needed when a strategy renders the text without the app's state
-  // ever seeing it.
+  // ever seeing it. `opts.only` runs a single strategy index.
   function fill(el, text, opts) {
-    for (const strategy of fillStrategies(text).slice((opts && opts.start) || 0)) {
+    const strategies = fillStrategies(text, el);
+    const start = (opts && opts.start) || 0;
+    const end = opts && typeof opts.only === 'number' ? Math.min(strategies.length, opts.only + 1) : strategies.length;
+    for (let i = start; i < end; i++) {
       try {
-        strategy(el);
+        strategies[i](el);
       } catch (_) {
         /* try the next one */
       }
-      if (matches(el, text)) return true;
+      if (matches(el, text)) return { ok: true, strategy: i };
     }
-    return matches(el, text, 0.5);
+    return { ok: false, strategy: -1 };
   }
 
   /* ---------------- submitting ---------------- */
 
-  function collect(selectors) {
+  function collect(selectors, deep) {
     const out = [];
-    for (const sel of selectors) for (const el of fastQueryAll(sel)) out.push(el);
+    const seen = new Set();
+    for (const sel of selectors) {
+      for (const el of deep ? deepQueryAll(sel) : fastQueryAll(sel)) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        out.push(el);
+      }
+    }
     return out;
   }
 
@@ -219,14 +277,16 @@ var LLM = (function () {
   // Last resort when every selector in `sends` missed: look inside the
   // composer's own footer. Geometry is bounded to the bottom-right corner so the
   // mic / attachment / model-picker controls next to it are not candidates.
-  function nearbySend(input) {
+  function nearbySend(input, deep) {
     if (!input) return null;
     const anchor = input.getBoundingClientRect();
-    const pool = collect(['button', '[role="button"]']).filter((el) => {
+    const pool = collect(['button', '[role="button"]', '[role="menuitem"]'], deep).filter((el) => {
       if (el === input || input.contains(el) || el.contains(input)) return false;
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) return false;
       if (isDisabled(el)) return false;
+      const name = accessibleName(el);
+      if (name && NOT_SEND.test(name)) return false;
       return r.bottom > anchor.bottom - 48 && r.top < anchor.bottom + 80 && r.right > anchor.right - 200;
     });
     if (!pool.length) return null;
@@ -257,9 +317,11 @@ var LLM = (function () {
 
   // Prefers the send button nearest the composer; DeepSeek's is a generic
   // div[role=button] and needs geometry to disambiguate.
-  function pickSend(selectors, input) {
-    const enabled = collect(selectors).filter((el) => !isDisabled(el));
-    if (!enabled.length) return nearbySend(input);
+  function pickSend(selectors, input, deep) {
+    const all = collect(selectors, deep);
+    if (!all.length) return nearbySend(input, deep);
+    const enabled = all.filter((el) => !isDisabled(el));
+    if (!enabled.length) return null;
     if (!input) return enabled[0];
 
     const anchor = input.getBoundingClientRect();
@@ -283,20 +345,21 @@ var LLM = (function () {
 
   function clickSend(btn) {
     if (!btn) return false;
+    try {
+      btn.click();
+      return true;
+    } catch (_) {
+      /* try requestSubmit as a fallback */
+    }
     if (btn.tagName === 'BUTTON' && btn.type === 'submit' && btn.form) {
       try {
         btn.form.requestSubmit(btn);
         return true;
       } catch (_) {
-        /* fall through to .click() */
+        /* nothing left to try */
       }
     }
-    try {
-      btn.click();
-      return true;
-    } catch (_) {
-      return false;
-    }
+    return false;
   }
 
   /* ---------------- adapters ---------------- */
@@ -409,7 +472,7 @@ var LLM = (function () {
       sites.find((s) => s.id === 'chatgpt' && /(^|\.)chatgpt\.com$|(^|\.)chat\.openai\.com$/.test(hostname)) ||
       sites.find((s) => s.id === 'gemini' && /(^|\.)gemini\.google\.com$/.test(hostname)) ||
       sites.find((s) => s.id === 'claude' && /(^|\.)claude\.ai$/.test(hostname)) ||
-      sites.find((s) => s.id === 'deepseek' && /(^|\.)deepseek\.com$/.test(hostname))
+      sites.find((s) => s.id === 'deepseek' && hostname === 'chat.deepseek.com')
     );
   }
 
@@ -418,7 +481,7 @@ var LLM = (function () {
   function describeComposerControls(input) {
     if (!input) return 'no composer';
     const a = input.getBoundingClientRect();
-    return collect(['button', '[role="button"]', '[role="menuitem"]'])
+    return collect(['button', '[role="button"]', '[role="menuitem"]'], true)
       .filter((el) => {
         const r = el.getBoundingClientRect();
         return r.width && r.height && r.bottom > a.top - 20 && r.top < a.bottom + 120;
@@ -446,6 +509,7 @@ var LLM = (function () {
     isVisible,
     isDisabled,
     elText,
+    matches,
     fill,
     pickSend,
     collect,

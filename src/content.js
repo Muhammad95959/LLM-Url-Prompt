@@ -28,7 +28,10 @@ const SEND_PARAMS = ['send', 'autosubmit', 'submit'];
 const STORE_KEY = 'llm-url-prompt/sent-chats/v1';
 const STORE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const INPUT_TIMEOUT_MS = 25000;
+const FILL_VERIFY_TIMEOUT_MS = 8000;
+const FILL_STRATEGY_COUNT = 3;
 const SEND_TIMEOUT_MS = 8000;
+const SEND_RETRY_TIMEOUT_MS = 3000;
 const CHAT_ID_TIMEOUT_MS = 120000;
 // How long one handled prompt stays blocked inside this page load.
 const HANDLED_TTL_MS = 10 * 60 * 1000;
@@ -185,27 +188,70 @@ function findInput() {
   return null;
 }
 
+let lastSendShadowSweep = 0;
+
 function findSend(input) {
-  return LLM.pickSend(site.sends, input);
+  const fast = LLM.pickSend(site.sends, input, false);
+  if (fast) return fast;
+  if (site.shadowHint && Date.now() - lastSendShadowSweep > 1500) {
+    lastSendShadowSweep = Date.now();
+    return LLM.pickSend(site.sends, input, true);
+  }
+  return null;
 }
 
 /* ---------------- main flow ---------------- */
 
-const POST_FILL_ATTEMPTS = 3;
-const POST_FILL_BACKOFF_MS = [150, 400];
+const FILL_SETTLE_MIN_MS = 500;
+const FILL_RETRY_DELAY_MS = 400;
 
 // These apps remount the composer on navigation and right after a send, and
 // DeepSeek's /a/chat landing URL redirects under us, which silently discards
-// whatever we filled. So re-resolve and re-fill until the text survives
+// whatever we filled. So re-resolve, re-fill and verify the text survives
 // instead of trusting one postFillDelay sleep.
-async function ensureFilled(prompt) {
-  for (let attempt = 0; attempt < POST_FILL_ATTEMPTS; attempt++) {
-    await sleep(attempt === 0 ? site.postFillDelay : POST_FILL_BACKOFF_MS[attempt - 1]);
+async function ensureFilled(prompt, windowMs) {
+  const deadline = Date.now() + windowMs;
+  const settleMs = Math.max(site.postFillDelay, FILL_SETTLE_MIN_MS);
+  let filledNode = null;
+  let filledAt = 0;
+  let lastStrategy = -1;
+  let nextStrategy = 0;
+
+  while (Date.now() <= deadline) {
     const live = findInput();
-    if (!live) continue;
-    if (!LLM.elText(live)) LLM.fill(live, prompt);
-    if (LLM.elText(live)) return live;
-    console.warn(TAG, 'composer was empty again after fill, attempt', attempt + 1);
+    if (!live) {
+      filledNode = null;
+      await sleep(150);
+      continue;
+    }
+
+    if (LLM.matches(live, prompt)) {
+      if (filledNode !== live) {
+        filledNode = live;
+        filledAt = Date.now();
+      }
+      if (Date.now() - filledAt >= settleMs) {
+        if (live.isConnected && LLM.matches(live, prompt)) return { input: live, strategy: lastStrategy };
+        filledNode = null;
+      }
+      await sleep(100);
+      continue;
+    }
+
+    filledNode = null;
+    const res = LLM.fill(live, prompt, { start: nextStrategy, only: nextStrategy });
+    if (res.ok) {
+      lastStrategy = res.strategy;
+      filledNode = live;
+      filledAt = Date.now();
+      nextStrategy = 0;
+      continue;
+    }
+    nextStrategy++;
+    if (nextStrategy >= FILL_STRATEGY_COUNT) {
+      nextStrategy = 0;
+      await sleep(FILL_RETRY_DELAY_MS);
+    }
   }
   return null;
 }
@@ -213,28 +259,38 @@ async function ensureFilled(prompt) {
 // A composer can hold the text visually while the app's own state never saw it
 // — a ProseMirror paste React ignores leaves the send control disabled forever.
 // So a dead send path is treated as a fill failure: re-fill with the next
-// strategy and look again before falling back to Enter.
-const SEND_ROUNDS = 2;
-
-async function clickSend(input, prompt) {
+// strategy and look again before giving up.
+async function clickSend(input, prompt, lastStrategy) {
   let live = input;
-  for (let round = 0; round < SEND_ROUNDS; round++) {
-    const timeout = round === 0 ? SEND_TIMEOUT_MS : 3000;
+  let nextStrategy = lastStrategy >= 0 ? lastStrategy + 1 : 0;
+  let first = true;
+
+  while (true) {
+    const timeout = first ? SEND_TIMEOUT_MS : SEND_RETRY_TIMEOUT_MS;
+    first = false;
     const btn = await LLM.waitFor(() => findSend(live), timeout, 200);
     if (btn) {
-      LLM.clickSend(btn);
+      if (!LLM.clickSend(btn)) {
+        console.warn(TAG, 'send click failed', site.id, accessible(btn));
+        return false;
+      }
       console.log(TAG, 'clicked send', site.id, accessible(btn));
       return true;
     }
+
     live = findInput() || live;
-    if (!LLM.elText(live)) {
-      console.warn(TAG, 'composer is empty again — giving up on send');
+    if (!live || !live.isConnected) {
+      console.warn(TAG, 'composer disappeared — giving up on send');
       return false;
     }
-    console.log(TAG, 'no enabled send control after fill — re-filling with strategy', round + 2);
-    LLM.fill(live, prompt, { start: round + 1 });
+    if (nextStrategy >= FILL_STRATEGY_COUNT) {
+      console.warn(TAG, 'no enabled send control after all fill strategies — giving up on send');
+      return false;
+    }
+    console.log(TAG, 'no enabled send control after fill — re-filling with strategy', nextStrategy + 1);
+    LLM.fill(live, prompt, { start: nextStrategy, only: nextStrategy });
+    nextStrategy++;
   }
-  return false;
 }
 
 async function run({ prompt, send }) {
@@ -248,15 +304,16 @@ async function run({ prompt, send }) {
 
   if (!site.isEmpty(input)) console.log(TAG, `${site.label} composer already has text — overwriting`);
 
-  const landed = LLM.fill(input, prompt);
-  if (!landed) {
+  const placed = await ensureFilled(prompt, FILL_VERIFY_TIMEOUT_MS);
+  if (!placed) {
     releaseHandled(prompt, send);
     toast(`Could not fill the ${site.label} prompt box — parameter ignored.`, 'error');
-    console.warn(TAG, 'fill failed', input);
+    console.warn(TAG, 'fill failed', findInput() || input);
     return;
   }
 
-  console.log(TAG, 'filled', site.id, { send, length: prompt.length });
+  const live = placed.input;
+  console.log(TAG, 'filled', site.id, { send, length: prompt.length, strategy: placed.strategy });
   toast(send ? `Prompt filled — sending to ${site.label}…` : `Prompt filled in ${site.label}. Not sent.`, send ? undefined : 'warn');
 
   if (!send) {
@@ -266,22 +323,15 @@ async function run({ prompt, send }) {
     return;
   }
 
-  const live = await ensureFilled(prompt);
-  if (!live) {
-    releaseHandled(prompt, send);
-    toast(`The ${site.label} prompt box kept losing the text — nothing sent.`, 'error');
-    console.log(TAG, 'composer controls nearby:', LLM.describeComposerControls(input));
-    return;
-  }
-
-  if (!(await clickSend(live, prompt))) {
+  const originPath = location.pathname;
+  if (!(await clickSend(live, prompt, placed.strategy))) {
     releaseHandled(prompt, send);
     toast(`No enabled ${site.label} send button — prompt left in the box, not sent.`, 'error');
-    console.warn(TAG, `no enabled send control after ${SEND_ROUNDS} rounds — not sending. Nearby controls → ${LLM.describeComposerControls(live)}`);
+    console.warn(TAG, `no enabled send control after ${FILL_STRATEGY_COUNT} strategies — not sending. Nearby controls → ${LLM.describeComposerControls(findInput() || live)}`);
     return;
   }
 
-  recordChatId(prompt, send);
+  recordChatId(prompt, send, originPath);
 }
 
 function accessible(el) {
@@ -293,13 +343,25 @@ function accessible(el) {
 // recorded: a send that happens while *already on* a conversation URL (the
 // path is identical to origin), and a send from a new-chat URL that navigates
 // into /c/<id>, /app/<id>, etc.
-function recordChatId(prompt, send) {
+function recordChatId(prompt, send, originPath) {
+  const startedOnConversation = site.conversationPath.test(originPath);
   const tryRecord = () => {
     const path = location.pathname;
     if (!site.conversationPath.test(path)) return false;
+    if (path !== originPath) {
+      rememberChat(path);
+      releaseHandled(prompt, send);
+      console.log(TAG, 'sent, chat id saved', path);
+      return true;
+    }
+    if (!startedOnConversation) return false;
+    // Same conversation path: wait for the composer to clear as proof the send
+    // actually happened; a transient missing input is not proof.
+    const live = findInput();
+    if (!live || LLM.matches(live, prompt)) return false;
     rememberChat(path);
     releaseHandled(prompt, send);
-    console.log(TAG, 'sent, chat id saved', path);
+    console.log(TAG, 'sent in existing chat, chat id saved', path);
     return true;
   };
 
@@ -314,7 +376,7 @@ function recordChatId(prompt, send) {
     if (Date.now() > deadline) {
       releaseHandled(prompt, send);
       clearInterval(id);
-      console.log(TAG, 'no conversation id appeared — nothing saved, a revisit will retry');
+      console.log(TAG, 'no confirmed send appeared — nothing saved, a revisit will retry');
     }
   }, 400);
 }

@@ -14,8 +14,31 @@ function dumpSend() {
   };
   const visible = (el) => {
     if (!el.isConnected) return false;
+    if (el.closest('[hidden]')) return false;
     const r = el.getBoundingClientRect();
-    return !!r.width && !!r.height && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden';
+    const cs = getComputedStyle(el);
+    return !!r.width && !!r.height && cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0';
+  };
+  const allDeep = (selector) => {
+    const out = [];
+    const seen = new Set();
+    const add = (root) => {
+      for (const el of root.querySelectorAll(selector)) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        out.push(el);
+      }
+    };
+    const walk = (root) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (!el.shadowRoot) continue;
+        add(el.shadowRoot);
+        walk(el.shadowRoot);
+      }
+    };
+    add(document);
+    walk(document);
+    return out;
   };
   const desc = (el) => ({
     tag: el.tagName.toLowerCase(),
@@ -37,13 +60,13 @@ function dumpSend() {
   const text = (el) =>
     (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' ? el.value : el.innerText || '').replace(/\u200b/g, '').trim();
 
-  const editors = [...document.querySelectorAll('[contenteditable="true"], textarea, [role="textbox"]')].filter(visible);
+  const editors = allDeep('[contenteditable="true"], textarea, [role="textbox"]').filter(visible);
   const composers = editors.map((el) => ({
     ...desc(el),
     placeholder: el.getAttribute('placeholder'),
     textLength: text(el).length,
     // controls sharing this editor's bottom edge = the footer controls
-    footer: [...document.querySelectorAll('button, [role="button"], [role="menuitem"]')]
+    footer: allDeep('button, [role="button"], [role="menuitem"]')
       .filter(visible)
       .filter((c) => Math.abs(c.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom) < 60)
       .map(desc),
@@ -51,7 +74,6 @@ function dumpSend() {
 
   const out = {
     url: location.href,
-    contentScriptVisible: typeof LLM !== 'undefined',
     composers,
   };
   const json = JSON.stringify(out, null, 1);
@@ -62,7 +84,7 @@ function dumpSend() {
     console.log(json);
   }
   console.table(
-    composers.flatMap((c) => c.footer.map((f) => ({ editor: c.tag + (c.name ? `[name=${c.name}]` : ''), text: f.textLength, control: f.tag, testid: f.testid || f.testId, aria: f.ariaLabel, cls: f.cls, disabled: f.disabled || f.ariaDisabled || f.disabledClass }))),
+    composers.flatMap((c) => c.footer.map((f) => ({ editor: c.tag + (c.name ? `[name=${c.name}]` : ''), text: c.textLength, control: f.tag, testid: f.testid || f.testId, aria: f.ariaLabel, cls: f.cls, disabled: f.disabled || f.ariaDisabled || f.disabledClass }))),
   );
   return out;
 }

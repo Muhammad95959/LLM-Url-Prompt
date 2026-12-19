@@ -8,8 +8,7 @@
     "https://chat.openai.com/*",
     "https://gemini.google.com/*",
     "https://claude.ai/*",
-    "https://chat.deepseek.com/*",
-    "https://platform.deepseek.com/*"
+    "https://chat.deepseek.com/*"
   ],
   "content_scripts": [
     {
@@ -18,8 +17,7 @@
         "https://chat.openai.com/*",
         "https://gemini.google.com/*",
         "https://claude.ai/*",
-        "https://chat.deepseek.com/*",
-        "https://platform.deepseek.com/*"
+        "https://chat.deepseek.com/*"
       ],
       "js": ["src/sites.js", "src/content.js"],
       "run_at": "document_start",
